@@ -1,61 +1,30 @@
 import time
 import requests
-from datetime import datetime
-
+from datetime import datetime, timezone
 from .database import SessionLocal
 from .models import Service, ServiceCheck
 
-
 def check_service(service_id: int):
-    db = SessionLocal()
-
-    try:
-        service = db.query(Service).filter(Service.id == service_id).first()
-
+    with SessionLocal() as db:
+        service = db.get(Service, service_id)
         if not service:
-            print(f"[Monitor] Service {service_id} not found")
             return
-
-        print(f"[Monitor] Checking {service.name} - {service.url}")
-
-        start = time.time()
-        status = "DOWN"
-        response_time = None
-
+        start = time.perf_counter()
+        status, latency = "DOWN", None
         try:
-            response = requests.get(
-                service.url,
-                timeout=5,
-                allow_redirects=True,
-                headers={"User-Agent": "PulseWatch/1.0"}
-            )
-
-            response_time = round(time.time() - start, 3)
-
-            if 200 <= response.status_code < 400:
-                status = "UP"
-            else:
-                status = "DOWN"
-
-        except Exception as e:
-            print(f"[Monitor] Error checking {service.name}: {e}")
-            status = "DOWN"
-            response_time = None
-
+            response = requests.get(service.url, timeout=5, headers={"User-Agent": "PulseWatch/2.0"})
+            latency = round(time.perf_counter() - start, 4)
+            status = "UP" if 200 <= response.status_code < 400 else "DOWN"
+            response.close()
+        except requests.RequestException:
+            pass
+        # Re-read after the network request in case the monitor was removed meanwhile.
+        db.expire_all()
+        service = db.get(Service, service_id)
+        if not service:
+            return
         service.status = status
-        service.response_time = response_time
-
-        history = ServiceCheck(
-            service_id=service.id,
-            status=status,
-            response_time=response_time,
-            checked_at=datetime.now().strftime("%H:%M:%S")
-        )
-
-        db.add(history)
+        service.response_time = latency
+        db.add(ServiceCheck(service_id=service_id, status=status, response_time=latency,
+                            checked_at=datetime.now(timezone.utc).isoformat()))
         db.commit()
-
-        print(f"[Monitor] {service.name} is {status} ({response_time}s)")
-
-    finally:
-        db.close()
